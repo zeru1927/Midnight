@@ -435,15 +435,14 @@ class SettingsWindow : Form
         return p;
     }
 
-    // Flowing colors, a breathing glow, a light sweep and twinkling stars.
+    // Colors and a light sweep move through the letters from left to right.
     void DrawTitle(Graphics g)
     {
         float t = animated ? (float)clock.Elapsed.TotalSeconds : 2;
         RectangleF r = title.GetBounds();
 
-        float pulse = .5f + .5f * (float)Math.Sin(t * 2.4);
         for (int glow = 17; glow > 0; glow -= 3)
-            using (Pen pen = new Pen(Color.FromArgb(9 + (int)(16 * pulse), Violet), glow)) { pen.LineJoin = LineJoin.Round; g.DrawPath(pen, title); }
+            using (Pen pen = new Pen(Color.FromArgb(17, Violet), glow)) { pen.LineJoin = LineJoin.Round; g.DrawPath(pen, title); }
 
         using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(0, 0, r.Width, 100), Purple, Blue, LinearGradientMode.Horizontal))
         {
@@ -472,27 +471,6 @@ class SettingsWindow : Form
                 g.Restore(state);
             }
         }
-
-        for (int i = 0; i < 6; i++)
-        {
-            float age = t * .5f + i * .37f;
-            int turn = (int)age; // a new spot every time a star has faded out
-            float light = (float)Math.Sin((age - turn) * Math.PI);
-            Star(g, r.X + (i * 61 + turn * 83) % (int)(r.Width + 24), 22 + (i * 29 + turn * 17) % 62, 7.5f * light, Color.FromArgb((int)(230 * light), 255, 255, 255));
-        }
-    }
-
-    static void Star(Graphics g, float x, float y, float r, Color c)
-    {
-        if (r < .5f) return;
-        PointF[] points = new PointF[8];
-        for (int i = 0; i < 8; i++)
-        {
-            double a = i * Math.PI / 4;
-            float d = i % 2 == 0 ? r : r * .22f;
-            points[i] = new PointF(x + d * (float)Math.Cos(a), y + d * (float)Math.Sin(a));
-        }
-        using (Brush b = new SolidBrush(c)) g.FillPolygon(b, points);
     }
 
     static void Switch(Graphics g, float right, float middle, bool on)
