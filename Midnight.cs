@@ -41,6 +41,15 @@ static class Native
     static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")]
     static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")]
+    static extern bool SystemParametersInfo(uint action, uint param, ref int value, uint flags);
+
+    // The "Animation effects" switch in Windows settings.
+    public static bool AnimationsEnabled()
+    {
+        int on = 1;
+        return !SystemParametersInfo(0x1042, 0, ref on, 0) || on != 0;
+    }
 
     // Needed so overlays cover the full monitor when displays use different scaling.
     public static void UseRealPixels()
@@ -199,19 +208,20 @@ class SettingsWindow : Form
 {
     static readonly Color Purple = Color.FromArgb(0x9b, 0x3d, 0xff), Violet = Color.FromArgb(0x7b, 0x5c, 0xff), Blue = Color.FromArgb(0x00, 0xb4, 0xff);
     static readonly Color TextColor = Color.FromArgb(0xf3, 0xf4, 0xfb), Muted = Color.FromArgb(0xa9, 0xae, 0xc8);
-    const int W = 420, Pad = 28;
+    const int W = 420, Pad = 28, TitleRight = W - 46, TitleBottom = 96, MinWake = 5, MaxWake = 300;
     static readonly PrivateFontCollection fonts = LoadFont();
 
     readonly MidnightApp app;
     readonly List<KeyValuePair<RectangleF, Action>> buttons = new List<KeyValuePair<RectangleF, Action>>();
-    readonly Font title = new Font(fonts.Families[0], 46, FontStyle.Bold | FontStyle.Italic, GraphicsUnit.Pixel);
-    readonly Font heading = new Font(fonts.Families[0], 17, FontStyle.Bold | FontStyle.Italic, GraphicsUnit.Pixel);
-    readonly Font body = new Font("Segoe UI", 14, GraphicsUnit.Pixel);
-    readonly Font small = new Font("Segoe UI", 12, GraphicsUnit.Pixel);
-    RectangleF slider;
+    readonly GraphicsPath title = TitlePath();
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    readonly System.Windows.Forms.Timer animation = new System.Windows.Forms.Timer();
+    readonly bool animated = Native.AnimationsEnabled();
+    Font heading, body, small; // in real pixels, so text stays sharp at any display scaling
+    RectangleF slider, wakeSlider;
     PointF mouse;
     float scale = 1;
-    bool dragging, capturing;
+    bool dragging, draggingWake, capturing;
     string hotkeyError = "";
 
     public SettingsWindow(MidnightApp app)
@@ -227,12 +237,40 @@ class SettingsWindow : Form
         DoubleBuffered = true;
         BackColor = Color.FromArgb(6, 7, 13);
         try { scale = Native.GetDpiForWindow(Handle) / 96f; } catch (EntryPointNotFoundException) { }
+        MakeFonts();
         Fit();
         Rectangle area = Screen.PrimaryScreen.WorkingArea;
         Location = new Point(area.X + (area.Width - Width) / 2, area.Y + (area.Height - Height) / 2);
         int round = 2; // rounded corners on Windows 11, ignored elsewhere
         try { Native.DwmSetWindowAttribute(Handle, 33, ref round, 4); } catch (DllNotFoundException) { }
+        animation.Interval = 33;
+        animation.Tick += delegate { Invalidate(new Rectangle(0, 0, (int)(TitleRight * scale), (int)(TitleBottom * scale))); };
     }
+
+    void MakeFonts()
+    {
+        DisposeFonts();
+        heading = new Font(fonts.Families[0], (float)Math.Round(18 * scale), FontStyle.Bold | FontStyle.Italic, GraphicsUnit.Pixel);
+        body = new Font("Segoe UI", (float)Math.Round(14 * scale), GraphicsUnit.Pixel);
+        small = new Font("Segoe UI", (float)Math.Round(12 * scale), GraphicsUnit.Pixel);
+    }
+
+    void DisposeFonts()
+    {
+        if (heading == null) return;
+        heading.Dispose(); body.Dispose(); small.Dispose();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { animation.Dispose(); title.Dispose(); DisposeFonts(); }
+        base.Dispose(disposing);
+    }
+
+    // Animate only while there is something to see.
+    void UpdateAnimation() { animation.Enabled = animated && Visible && WindowState != FormWindowState.Minimized; }
+    protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); UpdateAnimation(); }
+    protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); UpdateAnimation(); }
 
     static PrivateFontCollection LoadFont()
     {
@@ -250,7 +288,7 @@ class SettingsWindow : Form
 
     void Fit()
     {
-        int height = 504 + 38 * Screen.AllScreens.Length;
+        int height = 504 + 38 * Screen.AllScreens.Length + (app.Settings.WakeOnCursor ? 34 : 0);
         ClientSize = new Size((int)(W * scale), (int)(height * scale));
     }
 
@@ -294,8 +332,21 @@ class SettingsWindow : Form
         if (click != null) buttons.Add(new KeyValuePair<RectangleF, Action>(r, click));
     }
 
-    static void Text_(Graphics g, string s, Font f, Color c, RectangleF r, StringAlignment align)
+    // Draws at whole device pixels, without the scale transform, so letters are not blurred.
+    void Text_(Graphics g, string s, Font f, Color c, RectangleF u, StringAlignment align)
     {
+        Rectangle r = Rectangle.Round(new RectangleF(u.X * scale, u.Y * scale, u.Width * scale, u.Height * scale));
+        if (f != heading)
+        {
+            TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
+            if (align == StringAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
+            if (align == StringAlignment.Far) flags |= TextFormatFlags.Right;
+            TextRenderer.DrawText(g, s, f, r, c, flags);
+            return;
+        }
+        // The embedded font is only known to GDI+.
+        GraphicsState state = g.Save();
+        g.ResetTransform();
         using (Brush b = new SolidBrush(c))
         using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
         {
@@ -304,6 +355,91 @@ class SettingsWindow : Form
             sf.Trimming = StringTrimming.EllipsisCharacter;
             g.DrawString(s, f, b, r, sf);
         }
+        g.Restore(state);
+    }
+
+    static void Slider(Graphics g, RectangleF r, float position)
+    {
+        float x = r.X + r.Width * Math.Max(0, Math.Min(1, position));
+        using (Brush b = new SolidBrush(Color.FromArgb(46, 255, 255, 255))) Fill(g, r, 3, b);
+        using (Brush b = Ombre(r)) Fill(g, new RectangleF(r.X, r.Y, Math.Max(6, x - r.X), 6), 3, b);
+        using (Brush b = new SolidBrush(Color.FromArgb(70, Violet))) g.FillEllipse(b, x - 14, r.Y - 11, 28, 28);
+        g.FillEllipse(Brushes.White, x - 9, r.Y - 6, 18, 18);
+    }
+
+    static string Duration(int seconds)
+    {
+        if (seconds < 60) return seconds + " s";
+        return seconds / 60 + " min" + (seconds % 60 == 0 ? "" : " " + seconds % 60 + " s");
+    }
+
+    static GraphicsPath TitlePath()
+    {
+        GraphicsPath p = new GraphicsPath();
+        p.AddString("Midnight", fonts.Families[0], (int)(FontStyle.Bold | FontStyle.Italic), 46, new PointF(0, 0), StringFormat.GenericTypographic);
+        RectangleF size = p.GetBounds();
+        using (Matrix m = new Matrix()) { m.Translate(Pad - size.X, 34 - size.Y); p.Transform(m); }
+        return p;
+    }
+
+    // Flowing colors, a breathing glow, a light sweep and twinkling stars.
+    void DrawTitle(Graphics g)
+    {
+        float t = animated ? (float)clock.Elapsed.TotalSeconds : 2;
+        RectangleF r = title.GetBounds();
+
+        float pulse = .5f + .5f * (float)Math.Sin(t * 2.4);
+        for (int glow = 17; glow > 0; glow -= 3)
+            using (Pen pen = new Pen(Color.FromArgb(9 + (int)(16 * pulse), Violet), glow)) { pen.LineJoin = LineJoin.Round; g.DrawPath(pen, title); }
+
+        using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(0, 0, r.Width, 100), Purple, Blue, LinearGradientMode.Horizontal))
+        {
+            ColorBlend blend = new ColorBlend(3);
+            blend.Colors = new[] { Color.FromArgb(0xd0, 0x7c, 0xff), Color.FromArgb(0x8a, 0x74, 0xff), Color.FromArgb(0x35, 0xd6, 0xff) };
+            blend.Positions = new[] { 0f, .5f, 1f };
+            b.InterpolationColors = blend;
+            b.WrapMode = WrapMode.TileFlipX;
+            b.TranslateTransform(r.X + t * 90 % (2 * r.Width), 0);
+            g.FillPath(b, title);
+        }
+
+        float x = r.X - 80 + t % 3.2f / 1.2f * (r.Width + 80);
+        if (animated && x < r.Right)
+        {
+            RectangleF band = new RectangleF(x, r.Y - 4, 70, r.Height + 8);
+            using (LinearGradientBrush b = new LinearGradientBrush(RectangleF.Inflate(band, 1, 1), Color.White, Color.White, LinearGradientMode.Horizontal))
+            {
+                ColorBlend blend = new ColorBlend(3);
+                blend.Colors = new[] { Color.FromArgb(0, 255, 255, 255), Color.FromArgb(235, 255, 255, 255), Color.FromArgb(0, 255, 255, 255) };
+                blend.Positions = new[] { 0f, .5f, 1f };
+                b.InterpolationColors = blend;
+                GraphicsState state = g.Save();
+                g.SetClip(band, CombineMode.Intersect);
+                g.FillPath(b, title);
+                g.Restore(state);
+            }
+        }
+
+        for (int i = 0; i < 6; i++)
+        {
+            float age = t * .5f + i * .37f;
+            int turn = (int)age; // a new spot every time a star has faded out
+            float light = (float)Math.Sin((age - turn) * Math.PI);
+            Star(g, r.X + (i * 61 + turn * 83) % (int)(r.Width + 24), 22 + (i * 29 + turn * 17) % 62, 7.5f * light, Color.FromArgb((int)(230 * light), 255, 255, 255));
+        }
+    }
+
+    static void Star(Graphics g, float x, float y, float r, Color c)
+    {
+        if (r < .5f) return;
+        PointF[] points = new PointF[8];
+        for (int i = 0; i < 8; i++)
+        {
+            double a = i * Math.PI / 4;
+            float d = i % 2 == 0 ? r : r * .22f;
+            points[i] = new PointF(x + d * (float)Math.Cos(a), y + d * (float)Math.Sin(a));
+        }
+        using (Brush b = new SolidBrush(c)) g.FillPolygon(b, points);
     }
 
     static void Switch(Graphics g, float right, float middle, bool on)
@@ -318,15 +454,16 @@ class SettingsWindow : Form
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.ScaleTransform(scale, scale);
-        buttons.Clear();
         float h = ClientSize.Height / scale, inner = W - 2 * Pad;
 
         RectangleF all = new RectangleF(0, 0, W, h);
         using (LinearGradientBrush b = new LinearGradientBrush(all, Color.FromArgb(0x35, 0x12, 0x68), Color.FromArgb(0x06, 0x2c, 0x5e), 60f)) g.FillRectangle(b, all);
-        using (Brush b = Ombre(all)) g.FillRectangle(b, 0, 0, W, 3);
+        DrawTitle(g);
+        if (e.ClipRectangle.Bottom <= TitleBottom * scale && e.ClipRectangle.Right <= TitleRight * scale) return; // only an animation frame
 
+        buttons.Clear();
         RectangleF close = new RectangleF(W - 42, 14, 28, 28);
         if (close.Contains(mouse)) using (Brush b = new SolidBrush(Color.FromArgb(40, 255, 255, 255))) Fill(g, close, 8, b);
         using (Pen p = new Pen(Muted, 1.6f))
@@ -335,16 +472,6 @@ class SettingsWindow : Form
             g.DrawLine(p, close.Right - 9, close.Y + 9, close.X + 9, close.Bottom - 9);
         }
         buttons.Add(new KeyValuePair<RectangleF, Action>(close, Close));
-
-        using (GraphicsPath p = new GraphicsPath())
-        {
-            p.AddString("Midnight", title.FontFamily, (int)title.Style, title.Size, new PointF(0, 0), StringFormat.GenericTypographic);
-            RectangleF size = p.GetBounds();
-            using (Matrix m = new Matrix()) { m.Translate(Pad - size.X, 34 - size.Y); p.Transform(m); }
-            for (int glow = 14; glow > 0; glow -= 3)
-                using (Pen pen = new Pen(Color.FromArgb(14, Violet), glow)) { pen.LineJoin = LineJoin.Round; g.DrawPath(pen, p); }
-            using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(Pad - 1, 0, size.Width + 2, 100), Color.FromArgb(0xd0, 0x8c, 0xff), Color.FromArgb(0x4d, 0xd2, 0xff), LinearGradientMode.Horizontal)) g.FillPath(b, p);
-        }
 
         float y = 100;
         RectangleF main = new RectangleF(Pad, y, inner, 46);
@@ -357,11 +484,7 @@ class SettingsWindow : Form
         Text_(g, "Brightness", heading, TextColor, new RectangleF(Pad, y, 200, 24), StringAlignment.Near);
         Text_(g, app.Settings.Brightness + "%", heading, TextColor, new RectangleF(W - Pad - 100, y, 100, 24), StringAlignment.Far);
         slider = new RectangleF(Pad + 9, y + 40, inner - 18, 6);
-        using (Brush b = new SolidBrush(Color.FromArgb(46, 255, 255, 255))) Fill(g, slider, 3, b);
-        float x = slider.X + slider.Width * (app.Settings.Brightness - 1) / 99f;
-        using (Brush b = Ombre(slider)) Fill(g, new RectangleF(slider.X, slider.Y, Math.Max(6, x - slider.X), 6), 3, b);
-        using (Brush b = new SolidBrush(Color.FromArgb(70, Violet))) g.FillEllipse(b, x - 14, slider.Y - 11, 28, 28);
-        g.FillEllipse(Brushes.White, x - 9, slider.Y - 6, 18, 18);
+        Slider(g, slider, (app.Settings.Brightness - 1) / 99f);
 
         y = 236;
         Text_(g, "Hotkey", heading, TextColor, new RectangleF(Pad, y, 120, 24), StringAlignment.Near);
@@ -392,8 +515,16 @@ class SettingsWindow : Form
         RectangleF wake = new RectangleF(Pad, y, inner, 38);
         Panel(g, wake, delegate { app.Settings.WakeOnCursor = !app.Settings.WakeOnCursor; app.Changed(); });
         RectangleF k = RectangleF.Inflate(wake, -14, 0);
-        Text_(g, "Wake on cursor for " + app.Settings.WakeSeconds + " seconds", body, TextColor, k, StringAlignment.Near);
+        Text_(g, "Wake on cursor", body, TextColor, k, StringAlignment.Near);
         Switch(g, k.Right, y + 19, app.Settings.WakeOnCursor);
+        wakeSlider = RectangleF.Empty;
+        if (app.Settings.WakeOnCursor)
+        {
+            Text_(g, Duration(app.Settings.WakeSeconds), body, TextColor, new RectangleF(k.X, k.Y, k.Width - 50, k.Height), StringAlignment.Far);
+            wakeSlider = new RectangleF(Pad + 9, y + 55, inner - 18, 6);
+            Slider(g, wakeSlider, (app.Settings.WakeSeconds - MinWake) / (float)(MaxWake - MinWake));
+            y += 34;
+        }
 
         y += 44;
         RectangleF auto = new RectangleF(Pad, y, inner, 38);
@@ -415,6 +546,15 @@ class SettingsWindow : Form
         Invalidate();
     }
 
+    void SlideWake(float x)
+    {
+        float t = Math.Max(0, Math.Min(1, (x - wakeSlider.X) / wakeSlider.Width));
+        app.Settings.WakeSeconds = 5 * (int)Math.Round((MinWake + t * (MaxWake - MinWake)) / 5);
+        Invalidate();
+    }
+
+    bool OnWakeSlider(PointF p) { return !wakeSlider.IsEmpty && RectangleF.Inflate(wakeSlider, 12, 14).Contains(p); }
+
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
@@ -422,6 +562,7 @@ class SettingsWindow : Form
         PointF p = Unscaled(e);
         if (capturing) EndCapture();
         if (RectangleF.Inflate(slider, 12, 14).Contains(p)) { dragging = true; Slide(p.X); return; }
+        if (OnWakeSlider(p)) { draggingWake = true; SlideWake(p.X); return; }
         foreach (KeyValuePair<RectangleF, Action> b in buttons)
             if (b.Key.Contains(p)) { b.Value(); return; }
         if (p.Y < 95) { Native.ReleaseCapture(); Native.SendMessage(Handle, 0xA1, new IntPtr(2), IntPtr.Zero); } // drag the window
@@ -432,7 +573,8 @@ class SettingsWindow : Form
         base.OnMouseMove(e);
         mouse = Unscaled(e);
         if (dragging) { Slide(mouse.X); return; }
-        bool hand = RectangleF.Inflate(slider, 12, 14).Contains(mouse);
+        if (draggingWake) { SlideWake(mouse.X); return; }
+        bool hand = RectangleF.Inflate(slider, 12, 14).Contains(mouse) || OnWakeSlider(mouse);
         foreach (KeyValuePair<RectangleF, Action> b in buttons) hand |= b.Key.Contains(mouse);
         Cursor = hand ? Cursors.Hand : Cursors.Default;
         Invalidate();
@@ -446,6 +588,7 @@ class SettingsWindow : Form
 
     void EndDrag()
     {
+        if (draggingWake) { draggingWake = false; app.Save(); }
         if (!dragging) return;
         dragging = false;
         app.Changed();
@@ -485,6 +628,7 @@ class SettingsWindow : Form
         if (m.Msg == 0x2E0) // moved to a monitor with different scaling
         {
             scale = (m.WParam.ToInt64() & 0xffff) / 96f;
+            MakeFonts();
             Sync();
         }
     }
@@ -598,7 +742,7 @@ class MidnightApp : ApplicationContext
 
     public void Changed() { previewing = false; Save(); Refresh(); }
 
-    void Save()
+    public void Save()
     {
         try { Settings.Save(); }
         catch (Exception e) { tray.ShowBalloonTip(5000, "Could not save settings", e.Message, ToolTipIcon.Warning); }
