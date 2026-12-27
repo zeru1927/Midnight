@@ -185,6 +185,8 @@ class Settings
     public bool FirstRun;
     public string Hotkey = "Ctrl+Alt+D";
     public int Brightness = 1;
+    public bool FullBlack;
+    public int Level { get { return FullBlack ? 0 : Brightness; } }
     public bool WakeOnCursor = true;
     public int WakeSeconds = 30;
     public readonly HashSet<string> Skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -201,7 +203,12 @@ class Settings
             string value = line.Substring(eq + 1).Trim();
             int n;
             if (name == "hotkey") s.Hotkey = value;
-            else if (name == "brightness" && int.TryParse(value, out n)) s.Brightness = Math.Max(0, Math.Min(100, n));
+            else if (name == "brightness" && int.TryParse(value, out n))
+            {
+                s.Brightness = Math.Max(1, Math.Min(100, n));
+                if (n == 0) s.FullBlack = true;
+            }
+            else if (name == "fullblack") s.FullBlack = value != "0";
             else if (name == "wakeoncursor") s.WakeOnCursor = value != "0";
             else if (name == "wakeseconds" && int.TryParse(value, out n)) s.WakeSeconds = Math.Max(1, Math.Min(3600, n));
             else if (name == "skip")
@@ -217,6 +224,7 @@ class Settings
         File.WriteAllLines(FilePath, new[] {
             "hotkey=" + Hotkey,
             "brightness=" + Brightness,
+            "fullblack=" + (FullBlack ? "1" : "0"),
             "wakeoncursor=" + (WakeOnCursor ? "1" : "0"),
             "wakeseconds=" + WakeSeconds,
             "skip=" + string.Join(",", Skip)
@@ -363,7 +371,7 @@ class SettingsWindow : Form
 
     void Fit()
     {
-        int height = 520 + 38 * Screen.AllScreens.Length + (app.Settings.WakeOnCursor ? 34 : 0);
+        int height = 570 + 38 * Screen.AllScreens.Length + (app.Settings.WakeOnCursor ? 34 : 0);
         Size size = new Size((int)(W * scale), (int)(height * scale));
         if (size == ClientSize) return;
         DropTitleBack();
@@ -438,10 +446,15 @@ class SettingsWindow : Form
         g.Restore(state);
     }
 
-    static void Slider(Graphics g, RectangleF r, float position)
+    static void Slider(Graphics g, RectangleF r, float position, bool enabled)
     {
         float x = r.X + r.Width * Math.Max(0, Math.Min(1, position));
         using (Brush b = new SolidBrush(Color.FromArgb(46, 255, 255, 255))) Fill(g, r, 3, b);
+        if (!enabled)
+        {
+            using (Brush b = new SolidBrush(Color.FromArgb(0x6c, 0x6e, 0x8c))) g.FillEllipse(b, x - 9, r.Y - 6, 18, 18);
+            return;
+        }
         using (Brush b = Ombre(r)) Fill(g, new RectangleF(r.X, r.Y, Math.Max(6, x - r.X), 6), 3, b);
         using (Brush b = new SolidBrush(Color.FromArgb(70, Violet))) g.FillEllipse(b, x - 14, r.Y - 11, 28, 28);
         g.FillEllipse(Brushes.White, x - 9, r.Y - 6, 18, 18);
@@ -555,12 +568,17 @@ class SettingsWindow : Form
         buttons.Add(new KeyValuePair<RectangleF, Action>(main, app.Toggle));
 
         y = 166;
-        Text_(g, "Brightness", heading, TextColor, new RectangleF(Pad, y, 200, 24), StringAlignment.Near);
-        Text_(g, (app.Settings.Brightness == 0 ? "Black" : app.Settings.Brightness + "%"), heading, TextColor, new RectangleF(W - Pad - 100, y, 100, 24), StringAlignment.Far);
+        Text_(g, "Brightness", heading, app.Settings.FullBlack ? Muted : TextColor, new RectangleF(Pad, y, 200, 24), StringAlignment.Near);
+        Text_(g, app.Settings.Brightness + "%", heading, app.Settings.FullBlack ? Muted : TextColor, new RectangleF(W - Pad - 100, y, 100, 24), StringAlignment.Far);
         slider = new RectangleF(Pad + 9, y + 40, inner - 18, 6);
-        Slider(g, slider, app.Settings.Brightness / 100f);
+        Slider(g, slider, (app.Settings.Brightness - 1) / 99f, !app.Settings.FullBlack);
+        RectangleF black = new RectangleF(Pad, 230, inner, 38);
+        Panel(g, black, app.ToggleFullBlack);
+        RectangleF bl = RectangleF.Inflate(black, -14, 0);
+        Text_(g, "Full black screen", body, TextColor, bl, StringAlignment.Near);
+        Switch(g, bl.Right, black.Y + 19, app.Settings.FullBlack);
 
-        y = 236;
+        y = 286;
         Text_(g, "Hotkey", heading, TextColor, new RectangleF(Pad, y, 120, 24), StringAlignment.Near);
         Text_(g, hotkeyError, small, Color.FromArgb(0xff, 0xb5, 0x47), new RectangleF(Pad + 80, y, inner - 80, 24), StringAlignment.Far);
         RectangleF box = new RectangleF(Pad, y + 30, inner, 38);
@@ -570,7 +588,7 @@ class SettingsWindow : Form
         Text_(g, capturing ? "Press the new keys (Esc cancels)" : app.Settings.Hotkey.Replace("+", " + "), body, TextColor, label, StringAlignment.Near);
         if (!capturing) Text_(g, "Change", small, Muted, label, StringAlignment.Far);
 
-        y = 322;
+        y = 372;
         Text_(g, "Monitors to dim", heading, TextColor, new RectangleF(Pad, y, inner, 24), StringAlignment.Near);
         y += 30;
         foreach (Screen s in MidnightApp.OrderedScreens())
@@ -596,7 +614,7 @@ class SettingsWindow : Form
         {
             Text_(g, Duration(app.Settings.WakeSeconds), body, TextColor, new RectangleF(k.X, k.Y, k.Width - 50, k.Height), StringAlignment.Far);
             wakeSlider = new RectangleF(Pad + 9, y + 55, inner - 18, 6);
-            Slider(g, wakeSlider, (app.Settings.WakeSeconds - MinWake) / (float)(MaxWake - MinWake));
+            Slider(g, wakeSlider, (app.Settings.WakeSeconds - MinWake) / (float)(MaxWake - MinWake), true);
             y += 34;
         }
 
@@ -617,7 +635,7 @@ class SettingsWindow : Form
     void Slide(float x)
     {
         float t = Math.Max(0, Math.Min(1, (x - slider.X) / slider.Width));
-        app.PreviewBrightness((int)Math.Round(t * 100));
+        app.PreviewBrightness(1 + (int)Math.Round(t * 99));
         Invalidate();
     }
 
@@ -628,6 +646,7 @@ class SettingsWindow : Form
         Invalidate();
     }
 
+    bool OnBrightness(PointF p) { return !app.Settings.FullBlack && RectangleF.Inflate(slider, 12, 14).Contains(p); }
     bool OnWakeSlider(PointF p) { return !wakeSlider.IsEmpty && RectangleF.Inflate(wakeSlider, 12, 14).Contains(p); }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -636,7 +655,7 @@ class SettingsWindow : Form
         if (e.Button != MouseButtons.Left) return;
         PointF p = Unscaled(e);
         if (capturing) EndCapture();
-        if (RectangleF.Inflate(slider, 12, 14).Contains(p)) { dragging = true; Slide(p.X); return; }
+        if (OnBrightness(p)) { dragging = true; Slide(p.X); return; }
         if (OnWakeSlider(p)) { draggingWake = true; SlideWake(p.X); return; }
         foreach (KeyValuePair<RectangleF, Action> b in buttons)
             if (b.Key.Contains(p)) { b.Value(); return; }
@@ -649,7 +668,7 @@ class SettingsWindow : Form
         mouse = Unscaled(e);
         if (dragging) { Slide(mouse.X); return; }
         if (draggingWake) { SlideWake(mouse.X); return; }
-        bool hand = RectangleF.Inflate(slider, 12, 14).Contains(mouse) || OnWakeSlider(mouse);
+        bool hand = OnBrightness(mouse) || OnWakeSlider(mouse);
         int over = -1;
         for (int i = 0; i < buttons.Count; i++) if (buttons[i].Key.Contains(mouse)) over = i;
         Cursor = hand || over >= 0 ? Cursors.Hand : Cursors.Default;
@@ -838,7 +857,7 @@ class MidnightApp : ApplicationContext
             foreach (Screen screen in Screen.AllScreens)
             {
                 if (screen.Primary || Settings.Skip.Contains(screen.DeviceName)) continue;
-                Overlay o = new Overlay(screen.Bounds, Settings.Brightness);
+                Overlay o = new Overlay(screen.Bounds, Settings.Level);
                 overlays.Add(o);
                 o.Show();
                 o.KeepOnTop();
@@ -852,6 +871,14 @@ class MidnightApp : ApplicationContext
         Settings.Brightness = percent;
         if (!previewing) { previewing = true; Refresh(); }
         foreach (Overlay o in overlays) o.SetBrightness(percent);
+    }
+
+    public void ToggleFullBlack()
+    {
+        Settings.FullBlack = !Settings.FullBlack;
+        Save();
+        foreach (Overlay o in overlays) o.SetBrightness(Settings.Level);
+        if (window != null) window.Invalidate();
     }
 
     public void ToggleMonitor(string id)
