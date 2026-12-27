@@ -50,6 +50,10 @@ static class Native
     static extern bool GetLastInputInfo(ref LastInput info);
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromPoint(Point point, uint flags);
 
     // When the keyboard or mouse was last used. Says nothing about which key it was.
     public static uint LastInputTime()
@@ -105,11 +109,13 @@ static class Native
 class Overlay : Form
 {
     readonly Rectangle area;
+    public readonly IntPtr Monitor;
     readonly Stopwatch sinceCursor = new Stopwatch();
 
     public Overlay(Rectangle area, int brightness)
     {
         this.area = area;
+        Monitor = Native.MonitorFromPoint(new Point(area.X + area.Width / 2, area.Y + area.Height / 2), 0);
         FormBorderStyle = FormBorderStyle.None;
         AutoScaleMode = AutoScaleMode.None;
         StartPosition = FormStartPosition.Manual;
@@ -140,9 +146,9 @@ class Overlay : Form
     }
 
     // Using this monitor wakes it; it dims again once it has not been used for the given time.
-    public void Track(Point cursor, bool mouseUsed, Rectangle typedOn, int seconds)
+    public void Track(Point cursor, bool mouseUsed, IntPtr typedOn, int seconds)
     {
-        if (mouseUsed && area.Contains(cursor) || typedOn == area)
+        if (mouseUsed && Contains(cursor) || typedOn == Monitor)
         {
             sinceCursor.Restart();
             if (Visible) Hide();
@@ -153,6 +159,8 @@ class Overlay : Form
             KeepOnTop();
         }
     }
+
+    public bool Contains(Point p) { return area.Contains(p); }
 
     public void KeepOnTop()
     {
@@ -213,6 +221,7 @@ class HotkeyWindow : NativeWindow, IDisposable
     public static readonly int ShowSettings = Native.RegisterWindowMessage("Midnight.ShowSettings");
     public event Action Pressed;
     public event Action SettingsRequested;
+    public event Action DisplayChanged;
     public bool Clicked; // a click or wheel turn since the timer last looked
     bool watching;
 
@@ -248,6 +257,7 @@ class HotkeyWindow : NativeWindow, IDisposable
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == 0x7E && DisplayChanged != null) DisplayChanged();
         if (m.Msg == 0xFF && Native.IsClickOrWheel(m.LParam)) Clicked = true;
         if (m.Msg == 0x312 && Pressed != null) Pressed();
         if (m.Msg == ShowSettings && SettingsRequested != null) SettingsRequested();
@@ -273,6 +283,8 @@ class SettingsWindow : Form
     Font heading, body, small; // in real pixels, so text stays sharp at any display scaling
     RectangleF slider, wakeSlider;
     PointF mouse;
+    int hovered = -1;
+    Bitmap titleBack; // background and glow behind the moving colors, drawn once
     float scale = 1;
     bool dragging, draggingWake, capturing;
     string hotkeyError = "";
@@ -296,7 +308,7 @@ class SettingsWindow : Form
         Location = new Point(area.X + (area.Width - Width) / 2, area.Y + (area.Height - Height) / 2);
         int round = 2; // rounded corners on Windows 11, ignored elsewhere
         try { Native.DwmSetWindowAttribute(Handle, 33, ref round, 4); } catch (DllNotFoundException) { }
-        animation.Interval = 33;
+        animation.Interval = 45;
         animation.Tick += delegate { Invalidate(new Rectangle(0, 0, (int)(TitleRight * scale), (int)(TitleBottom * scale))); };
     }
 
@@ -316,9 +328,11 @@ class SettingsWindow : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { animation.Dispose(); title.Dispose(); DisposeFonts(); }
+        if (disposing) { animation.Dispose(); title.Dispose(); DisposeFonts(); DropTitleBack(); BufferedGraphicsManager.Current.Invalidate(); }
         base.Dispose(disposing);
     }
+
+    void DropTitleBack() { if (titleBack != null) titleBack.Dispose(); titleBack = null; }
 
     // Animate only while there is something to see.
     void UpdateAnimation() { animation.Enabled = animated && Visible && WindowState != FormWindowState.Minimized; }
@@ -341,8 +355,13 @@ class SettingsWindow : Form
 
     void Fit()
     {
-        int height = 504 + 38 * Screen.AllScreens.Length + (app.Settings.WakeOnCursor ? 34 : 0);
-        ClientSize = new Size((int)(W * scale), (int)(height * scale));
+        int height = 520 + 38 * Screen.AllScreens.Length + (app.Settings.WakeOnCursor ? 34 : 0);
+        Size size = new Size((int)(W * scale), (int)(height * scale));
+        if (size == ClientSize) return;
+        DropTitleBack();
+        ClientSize = size;
+        // Reuse one paint buffer instead of allocating a new one for every frame.
+        BufferedGraphicsManager.Current.MaximumBuffer = new Size(size.Width + 1, size.Height + 1);
     }
 
     public void Sync() { Fit(); Invalidate(); }
@@ -441,9 +460,6 @@ class SettingsWindow : Form
         float t = animated ? (float)clock.Elapsed.TotalSeconds : 2;
         RectangleF r = title.GetBounds();
 
-        for (int glow = 17; glow > 0; glow -= 3)
-            using (Pen pen = new Pen(Color.FromArgb(17, Violet), glow)) { pen.LineJoin = LineJoin.Round; g.DrawPath(pen, title); }
-
         using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(0, 0, r.Width, 100), Purple, Blue, LinearGradientMode.Horizontal))
         {
             ColorBlend blend = new ColorBlend(3);
@@ -481,18 +497,37 @@ class SettingsWindow : Form
         g.FillEllipse(Brushes.White, on ? r.Right - 17 : r.X + 3, r.Y + 3, 14, 14);
     }
 
+    static void Background(Graphics g, float height)
+    {
+        RectangleF all = new RectangleF(0, 0, W, height);
+        using (LinearGradientBrush b = new LinearGradientBrush(all, Color.FromArgb(0x35, 0x12, 0x68), Color.FromArgb(0x06, 0x2c, 0x5e), 60f)) g.FillRectangle(b, all);
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        g.ScaleTransform(scale, scale);
         float h = ClientSize.Height / scale, inner = W - 2 * Pad;
 
-        RectangleF all = new RectangleF(0, 0, W, h);
-        using (LinearGradientBrush b = new LinearGradientBrush(all, Color.FromArgb(0x35, 0x12, 0x68), Color.FromArgb(0x06, 0x2c, 0x5e), 60f)) g.FillRectangle(b, all);
+        if (titleBack == null)
+        {
+            titleBack = new Bitmap((int)(TitleRight * scale), (int)(TitleBottom * scale), System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (Graphics b = Graphics.FromImage(titleBack))
+            {
+                b.SmoothingMode = SmoothingMode.AntiAlias;
+                b.ScaleTransform(scale, scale);
+                Background(b, h);
+                for (int glow = 17; glow > 0; glow -= 3)
+                    using (Pen pen = new Pen(Color.FromArgb(17, Violet), glow)) { pen.LineJoin = LineJoin.Round; b.DrawPath(pen, title); }
+            }
+        }
+        bool frame = e.ClipRectangle.Bottom <= titleBack.Height && e.ClipRectangle.Right <= titleBack.Width; // only an animation frame
+        if (!frame) { g.ScaleTransform(scale, scale); Background(g, h); g.ResetTransform(); }
+        g.DrawImage(titleBack, new Rectangle(0, 0, titleBack.Width, titleBack.Height), 0, 0, titleBack.Width, titleBack.Height, GraphicsUnit.Pixel);
+        g.ScaleTransform(scale, scale);
         DrawTitle(g);
-        if (e.ClipRectangle.Bottom <= TitleBottom * scale && e.ClipRectangle.Right <= TitleRight * scale) return; // only an animation frame
+        if (frame) return;
 
         buttons.Clear();
         RectangleF close = new RectangleF(W - 42, 14, 28, 28);
@@ -564,6 +599,7 @@ class SettingsWindow : Form
         Text_(g, "Start with Windows", body, TextColor, a, StringAlignment.Near);
         Switch(g, a.Right, y + 19, app.AutoStart);
         Text_(g, "Closing this window keeps Midnight in the tray.", small, Muted, new RectangleF(Pad, y + 44, inner, 22), StringAlignment.Center);
+        Text_(g, "Version " + Assembly.GetExecutingAssembly().GetName().Version.ToString(3), small, Muted, new RectangleF(Pad, y + 64, inner, 20), StringAlignment.Center);
     }
 
     // ---- input ----
@@ -606,14 +642,15 @@ class SettingsWindow : Form
         if (dragging) { Slide(mouse.X); return; }
         if (draggingWake) { SlideWake(mouse.X); return; }
         bool hand = RectangleF.Inflate(slider, 12, 14).Contains(mouse) || OnWakeSlider(mouse);
-        foreach (KeyValuePair<RectangleF, Action> b in buttons) hand |= b.Key.Contains(mouse);
-        Cursor = hand ? Cursors.Hand : Cursors.Default;
-        Invalidate();
+        int over = -1;
+        for (int i = 0; i < buttons.Count; i++) if (buttons[i].Key.Contains(mouse)) over = i;
+        Cursor = hand || over >= 0 ? Cursors.Hand : Cursors.Default;
+        if (over != hovered) { hovered = over; Invalidate(); } // repaint only when the highlight changes
     }
 
     protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); EndDrag(); }
     protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); EndDrag(); }
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); mouse = new PointF(-1, -1); Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); mouse = new PointF(-1, -1); hovered = -1; Invalidate(); }
     protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); if (capturing) EndCapture(); }
     protected override void OnFormClosed(FormClosedEventArgs e) { EndDrag(); if (capturing) EndCapture(); base.OnFormClosed(e); }
 
@@ -677,7 +714,9 @@ class MidnightApp : ApplicationContext
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     SettingsWindow window;
     bool previewing;
+    readonly System.Windows.Forms.Timer displayTimer = new System.Windows.Forms.Timer();
     string layout = "";
+    IntPtr foreground;
     Point cursor;
     int ticks, still;
     uint lastInput;
@@ -699,36 +738,55 @@ class MidnightApp : ApplicationContext
             tray.ShowBalloonTip(5000, "Midnight is running", "Press " + Settings.Hotkey + " to dim your side monitors. Click the tray icon for settings.", ToolTipIcon.Info);
         if (Settings.FirstRun) Save();
 
-        timer.Interval = 100;
-        timer.Tick += delegate
+        timer.Interval = 200;
+        timer.Tick += delegate { Watch(); };
+
+        // Rebuild when monitors change (for example, a game switches resolution), once Windows has settled.
+        displayTimer.Interval = 700;
+        displayTimer.Tick += delegate { displayTimer.Stop(); if (Layout() != layout) Refresh(); };
+        hotkey.DisplayChanged += delegate { displayTimer.Stop(); displayTimer.Start(); };
+        layout = Layout();
+    }
+
+    // Runs five times a second while dimmed, and not at all otherwise.
+    void Watch()
+    {
+        Point now = Cursor.Position;
+        IntPtr active = Native.GetForegroundWindow();
+        if (Settings.WakeOnCursor && !previewing)
         {
-            Point now = Cursor.Position;
             // The first second is ignored: it holds the release of the key or button that just dimmed the monitors.
             bool settled = sinceRefresh.ElapsedMilliseconds >= 1000;
+            bool mouse = now != cursor || hotkey.Clicked;
             bool mouseUsed = now != cursor || hotkey.Clicked && settled;
-            Rectangle typedOn = TypedOn(now != cursor || hotkey.Clicked, settled);
+            IntPtr focus = Native.MonitorFromWindow(active, 0);
+            IntPtr typedOn = TypedOn(focus, mouse, settled);
             hotkey.Clicked = false;
-            if (Settings.WakeOnCursor && !previewing)
-                foreach (Overlay o in overlays) o.Track(now, mouseUsed, typedOn, Settings.WakeSeconds);
-            cursor = now;
-            if (++ticks % 10 != 0) return;
-            // Once a second: rebuild when monitors change (for example, a game switches resolution).
-            if (Layout() != layout) Refresh();
-            else foreach (Overlay o in overlays) o.KeepOnTop();
-        };
+            bool near = false;
+            foreach (Overlay o in overlays)
+            {
+                o.Track(now, mouseUsed, typedOn, Settings.WakeSeconds);
+                near |= o.Contains(now) || o.Monitor == focus;
+            }
+            // Clicks only matter while a side monitor is in use, so a game on the main display costs nothing.
+            hotkey.WatchMouse(near);
+        }
+        cursor = now;
+        // Another always-on-top window may have covered the overlays.
+        if (active != foreground || ++ticks % 25 == 0)
+            foreach (Overlay o in overlays) o.KeepOnTop();
+        foreground = active;
     }
 
     // Input that did not come from the mouse is typing: it belongs to the monitor with the active window.
-    Rectangle TypedOn(bool mouse, bool settled)
+    IntPtr TypedOn(IntPtr focus, bool mouse, bool settled)
     {
         uint input = Native.LastInputTime();
         bool changed = input != lastInput;
         lastInput = input;
         still = mouse ? 0 : still + 1;
         // Two ticks without the mouse, so the tail of a mouse movement is not taken for typing.
-        if (!changed || still < 2 || !settled) return Rectangle.Empty;
-        IntPtr active = Native.GetForegroundWindow();
-        return active == IntPtr.Zero ? Rectangle.Empty : Screen.FromHandle(active).Bounds;
+        return changed && still >= 2 && settled ? focus : IntPtr.Zero;
     }
 
     // ---- monitors ----
@@ -767,7 +825,7 @@ class MidnightApp : ApplicationContext
         lastInput = Native.LastInputTime();
         sinceRefresh.Restart();
         timer.Enabled = Dimmed;
-        hotkey.WatchMouse(Dimmed && Settings.WakeOnCursor);
+        if (!Dimmed || !Settings.WakeOnCursor) hotkey.WatchMouse(false);
         if (Dimmed || previewing)
             foreach (Screen screen in Screen.AllScreens)
             {
