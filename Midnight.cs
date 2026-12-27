@@ -176,7 +176,7 @@ class Settings
     static readonly string FilePath = Path.Combine(Folder, "settings.txt");
     public bool FirstRun;
     public string Hotkey = "Ctrl+Alt+D";
-    public int Brightness = 10;
+    public int Brightness = 1;
     public bool WakeOnCursor = true;
     public int WakeSeconds = 30;
     public readonly HashSet<string> Skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
