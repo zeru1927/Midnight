@@ -59,6 +59,33 @@ static class Native
         return GetLastInputInfo(ref info) ? info.Time : 0;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct RawDevice { public ushort Page, Usage; public uint Flags; public IntPtr Target; }
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool RegisterRawInputDevices(RawDevice[] devices, uint count, uint size);
+    [DllImport("user32.dll")]
+    static extern uint GetRawInputData(IntPtr input, uint command, byte[] data, ref uint size, uint headerSize);
+    static readonly byte[] raw = new byte[256];
+
+    // Sends WM_INPUT to the window for every mouse event, whichever app has focus. Mouse only, never the keyboard.
+    public static void WatchMouse(IntPtr window, bool on)
+    {
+        RawDevice mouse = new RawDevice();
+        mouse.Page = 1;
+        mouse.Usage = 2;
+        mouse.Flags = on ? 0x100u : 1u; // INPUTSINK or REMOVE
+        mouse.Target = on ? window : IntPtr.Zero;
+        RegisterRawInputDevices(new[] { mouse }, 1, (uint)Marshal.SizeOf(typeof(RawDevice)));
+    }
+
+    // True for a click or wheel turn, false for plain movement. Offsets are for x64.
+    public static bool IsClickOrWheel(IntPtr input)
+    {
+        uint size = (uint)raw.Length;
+        uint read = GetRawInputData(input, 0x10000003, raw, ref size, 24);
+        return read != uint.MaxValue && read >= 32 && BitConverter.ToUInt32(raw, 0) == 0 && BitConverter.ToUInt16(raw, 28) != 0;
+    }
+
     // The "Animation effects" switch in Windows settings.
     public static bool AnimationsEnabled()
     {
@@ -77,7 +104,7 @@ static class Native
 
 class Overlay : Form
 {
-    public readonly Rectangle area;
+    readonly Rectangle area;
     readonly Stopwatch sinceCursor = new Stopwatch();
 
     public Overlay(Rectangle area, int brightness)
@@ -113,9 +140,9 @@ class Overlay : Form
     }
 
     // Using this monitor wakes it; it dims again once it has not been used for the given time.
-    public void Track(bool used, int seconds)
+    public void Track(Point cursor, bool mouseUsed, Rectangle typedOn, int seconds)
     {
-        if (used)
+        if (mouseUsed && area.Contains(cursor) || typedOn == area)
         {
             sinceCursor.Restart();
             if (Visible) Hide();
@@ -186,6 +213,17 @@ class HotkeyWindow : NativeWindow, IDisposable
     public static readonly int ShowSettings = Native.RegisterWindowMessage("Midnight.ShowSettings");
     public event Action Pressed;
     public event Action SettingsRequested;
+    public bool Clicked; // a click or wheel turn since the timer last looked
+    bool watching;
+
+    public void WatchMouse(bool on)
+    {
+        if (on == watching) return;
+        watching = on;
+        Clicked = false;
+        Native.WatchMouse(Handle, on);
+    }
+
     public HotkeyWindow() { CreateParams p = new CreateParams(); p.Caption = "Midnight hotkey"; CreateHandle(p); }
 
     public void Unregister() { Native.UnregisterHotKey(Handle, 1); }
@@ -210,12 +248,13 @@ class HotkeyWindow : NativeWindow, IDisposable
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == 0xFF && Native.IsClickOrWheel(m.LParam)) Clicked = true;
         if (m.Msg == 0x312 && Pressed != null) Pressed();
         if (m.Msg == ShowSettings && SettingsRequested != null) SettingsRequested();
         base.WndProc(ref m);
     }
 
-    public void Dispose() { Unregister(); DestroyHandle(); }
+    public void Dispose() { WatchMouse(false); Unregister(); DestroyHandle(); }
 }
 
 class SettingsWindow : Form
@@ -529,7 +568,7 @@ class SettingsWindow : Form
         RectangleF wake = new RectangleF(Pad, y, inner, 38);
         Panel(g, wake, delegate { app.Settings.WakeOnCursor = !app.Settings.WakeOnCursor; app.Changed(); });
         RectangleF k = RectangleF.Inflate(wake, -14, 0);
-        Text_(g, "Wake on cursor", body, TextColor, k, StringAlignment.Near);
+        Text_(g, "Wake on activity", body, TextColor, k, StringAlignment.Near);
         Switch(g, k.Right, y + 19, app.Settings.WakeOnCursor);
         wakeSlider = RectangleF.Empty;
         if (app.Settings.WakeOnCursor)
@@ -686,10 +725,13 @@ class MidnightApp : ApplicationContext
         timer.Tick += delegate
         {
             Point now = Cursor.Position;
-            bool moved = now != cursor;
-            Rectangle typedOn = TypedOn(moved);
+            // The first second is ignored: it holds the release of the key or button that just dimmed the monitors.
+            bool settled = sinceRefresh.ElapsedMilliseconds >= 1000;
+            bool mouseUsed = now != cursor || hotkey.Clicked && settled;
+            Rectangle typedOn = TypedOn(now != cursor || hotkey.Clicked, settled);
+            hotkey.Clicked = false;
             if (Settings.WakeOnCursor && !previewing)
-                foreach (Overlay o in overlays) o.Track(moved && o.area.Contains(now) || typedOn == o.area, Settings.WakeSeconds);
+                foreach (Overlay o in overlays) o.Track(now, mouseUsed, typedOn, Settings.WakeSeconds);
             cursor = now;
             if (++ticks % 10 != 0) return;
             // Once a second: rebuild when monitors change (for example, a game switches resolution).
@@ -698,15 +740,15 @@ class MidnightApp : ApplicationContext
         };
     }
 
-    // Input without cursor movement is typing or clicking: it belongs to the monitor with the active window.
-    Rectangle TypedOn(bool moved)
+    // Input that did not come from the mouse is typing: it belongs to the monitor with the active window.
+    Rectangle TypedOn(bool mouse, bool settled)
     {
         uint input = Native.LastInputTime();
         bool changed = input != lastInput;
         lastInput = input;
-        still = moved ? 0 : still + 1;
-        // Skip the tail of a mouse movement, and the release of the hotkey that just dimmed the monitors.
-        if (!changed || still < 2 || sinceRefresh.ElapsedMilliseconds < 1000) return Rectangle.Empty;
+        still = mouse ? 0 : still + 1;
+        // Two ticks without the mouse, so the tail of a mouse movement is not taken for typing.
+        if (!changed || still < 2 || !settled) return Rectangle.Empty;
         IntPtr active = Native.GetForegroundWindow();
         return active == IntPtr.Zero ? Rectangle.Empty : Screen.FromHandle(active).Bounds;
     }
@@ -747,6 +789,7 @@ class MidnightApp : ApplicationContext
         lastInput = Native.LastInputTime();
         sinceRefresh.Restart();
         timer.Enabled = Dimmed;
+        hotkey.WatchMouse(Dimmed && Settings.WakeOnCursor);
         if (Dimmed || previewing)
             foreach (Screen screen in Screen.AllScreens)
             {
