@@ -51,6 +51,8 @@ static class Native
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
+    public static extern bool SetLayeredWindowAttributes(IntPtr window, uint colorKey, byte alpha, uint flags);
+    [DllImport("user32.dll")]
     public static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
     [DllImport("user32.dll")]
     public static extern IntPtr MonitorFromPoint(Point point, uint flags);
@@ -110,6 +112,7 @@ class Overlay : Form
 {
     readonly Rectangle area;
     public readonly IntPtr Monitor;
+    byte alpha;
     readonly Stopwatch sinceCursor = new Stopwatch();
 
     public Overlay(Rectangle area, int brightness)
@@ -129,8 +132,13 @@ class Overlay : Form
     // This lets through 10% of the *light*.
     public void SetBrightness(int percent)
     {
-        Opacity = 1.0 - Math.Pow(percent / 100.0, 1 / 2.2);
+        alpha = (byte)Math.Round(255 * (1.0 - Math.Pow(percent / 100.0, 1 / 2.2)));
+        if (IsHandleCreated) ApplyAlpha();
     }
+
+    // Not Form.Opacity: WinForms stops updating the window at exactly 1.0, which is the full black setting.
+    void ApplyAlpha() { Native.SetLayeredWindowAttributes(Handle, 0, alpha, 2); }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); ApplyAlpha(); }
 
     protected override bool ShowWithoutActivation { get { return true; } }
 
@@ -193,7 +201,7 @@ class Settings
             string value = line.Substring(eq + 1).Trim();
             int n;
             if (name == "hotkey") s.Hotkey = value;
-            else if (name == "brightness" && int.TryParse(value, out n)) s.Brightness = Math.Max(1, Math.Min(100, n));
+            else if (name == "brightness" && int.TryParse(value, out n)) s.Brightness = Math.Max(0, Math.Min(100, n));
             else if (name == "wakeoncursor") s.WakeOnCursor = value != "0";
             else if (name == "wakeseconds" && int.TryParse(value, out n)) s.WakeSeconds = Math.Max(1, Math.Min(3600, n));
             else if (name == "skip")
@@ -548,9 +556,9 @@ class SettingsWindow : Form
 
         y = 166;
         Text_(g, "Brightness", heading, TextColor, new RectangleF(Pad, y, 200, 24), StringAlignment.Near);
-        Text_(g, app.Settings.Brightness + "%", heading, TextColor, new RectangleF(W - Pad - 100, y, 100, 24), StringAlignment.Far);
+        Text_(g, (app.Settings.Brightness == 0 ? "Black" : app.Settings.Brightness + "%"), heading, TextColor, new RectangleF(W - Pad - 100, y, 100, 24), StringAlignment.Far);
         slider = new RectangleF(Pad + 9, y + 40, inner - 18, 6);
-        Slider(g, slider, (app.Settings.Brightness - 1) / 99f);
+        Slider(g, slider, app.Settings.Brightness / 100f);
 
         y = 236;
         Text_(g, "Hotkey", heading, TextColor, new RectangleF(Pad, y, 120, 24), StringAlignment.Near);
@@ -609,7 +617,7 @@ class SettingsWindow : Form
     void Slide(float x)
     {
         float t = Math.Max(0, Math.Min(1, (x - slider.X) / slider.Width));
-        app.PreviewBrightness(1 + (int)Math.Round(t * 99));
+        app.PreviewBrightness((int)Math.Round(t * 100));
         Invalidate();
     }
 
