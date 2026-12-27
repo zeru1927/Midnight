@@ -8,7 +8,7 @@ A small Windows tray app that dims your side monitors while you game. The main d
 
 - Press **Ctrl+Alt+D** to dim, and again to undim. Change the hotkey in settings.
 - Side monitors go to 10% brightness by default. Drag the slider to change it.
-- Move the cursor on a dimmed monitor to wake it. It dims again 30 seconds after the cursor last moved there. Adjust that time in settings, from 5 seconds to 5 minutes.
+- Move the cursor on a dimmed monitor, or type in a window there, to wake it. It dims again 30 seconds after you last used it. Adjust that time in settings, from 5 seconds to 5 minutes.
 - Click the tray icon for settings. Right-click it to exit.
 - Turn on **Start with Windows** to have it ready in the tray after sign-in.
 

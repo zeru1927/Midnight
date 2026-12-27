@@ -44,6 +44,21 @@ static class Native
     [DllImport("user32.dll")]
     static extern bool SystemParametersInfo(uint action, uint param, ref int value, uint flags);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct LastInput { public uint Size, Time; }
+    [DllImport("user32.dll")]
+    static extern bool GetLastInputInfo(ref LastInput info);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    // When the keyboard or mouse was last used. Says nothing about which key it was.
+    public static uint LastInputTime()
+    {
+        LastInput info = new LastInput();
+        info.Size = 8;
+        return GetLastInputInfo(ref info) ? info.Time : 0;
+    }
+
     // The "Animation effects" switch in Windows settings.
     public static bool AnimationsEnabled()
     {
@@ -62,7 +77,7 @@ static class Native
 
 class Overlay : Form
 {
-    readonly Rectangle area;
+    public readonly Rectangle area;
     readonly Stopwatch sinceCursor = new Stopwatch();
 
     public Overlay(Rectangle area, int brightness)
@@ -97,11 +112,10 @@ class Overlay : Form
         }
     }
 
-    // Moving the cursor on this monitor wakes it; it dims again once the cursor
-    // has not moved here for the given time.
-    public void Track(Point cursor, bool moved, int seconds)
+    // Using this monitor wakes it; it dims again once it has not been used for the given time.
+    public void Track(bool used, int seconds)
     {
-        if (moved && area.Contains(cursor))
+        if (used)
         {
             sinceCursor.Restart();
             if (Visible) Hide();
@@ -648,7 +662,9 @@ class MidnightApp : ApplicationContext
     bool previewing;
     string layout = "";
     Point cursor;
-    int ticks;
+    int ticks, still;
+    uint lastInput;
+    readonly Stopwatch sinceRefresh = new Stopwatch();
 
     public MidnightApp()
     {
@@ -670,14 +686,29 @@ class MidnightApp : ApplicationContext
         timer.Tick += delegate
         {
             Point now = Cursor.Position;
+            bool moved = now != cursor;
+            Rectangle typedOn = TypedOn(moved);
             if (Settings.WakeOnCursor && !previewing)
-                foreach (Overlay o in overlays) o.Track(now, now != cursor, Settings.WakeSeconds);
+                foreach (Overlay o in overlays) o.Track(moved && o.area.Contains(now) || typedOn == o.area, Settings.WakeSeconds);
             cursor = now;
             if (++ticks % 10 != 0) return;
             // Once a second: rebuild when monitors change (for example, a game switches resolution).
             if (Layout() != layout) Refresh();
             else foreach (Overlay o in overlays) o.KeepOnTop();
         };
+    }
+
+    // Input without cursor movement is typing or clicking: it belongs to the monitor with the active window.
+    Rectangle TypedOn(bool moved)
+    {
+        uint input = Native.LastInputTime();
+        bool changed = input != lastInput;
+        lastInput = input;
+        still = moved ? 0 : still + 1;
+        // Skip the tail of a mouse movement, and the release of the hotkey that just dimmed the monitors.
+        if (!changed || still < 2 || sinceRefresh.ElapsedMilliseconds < 1000) return Rectangle.Empty;
+        IntPtr active = Native.GetForegroundWindow();
+        return active == IntPtr.Zero ? Rectangle.Empty : Screen.FromHandle(active).Bounds;
     }
 
     // ---- monitors ----
@@ -713,6 +744,8 @@ class MidnightApp : ApplicationContext
         overlays.Clear();
         layout = Layout();
         cursor = Cursor.Position;
+        lastInput = Native.LastInputTime();
+        sinceRefresh.Restart();
         timer.Enabled = Dimmed;
         if (Dimmed || previewing)
             foreach (Screen screen in Screen.AllScreens)
