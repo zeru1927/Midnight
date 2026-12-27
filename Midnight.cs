@@ -139,7 +139,7 @@ class Settings
             else if (name == "wakeoncursor") s.WakeOnCursor = value != "0";
             else if (name == "wakeseconds" && int.TryParse(value, out n)) s.WakeSeconds = Math.Max(1, Math.Min(3600, n));
             else if (name == "skip")
-                foreach (string d in value.Split(','))
+                foreach (string d in value.Split(new[] { ',' }))
                     if (d.Trim() != "") s.Skip.Add(d.Trim());
         }
         return s;
@@ -172,7 +172,7 @@ class HotkeyWindow : NativeWindow, IDisposable
         Unregister();
         uint modifiers = 0x4000; // do not repeat while held down
         Keys key = Keys.None;
-        foreach (string raw in text.Split('+'))
+        foreach (string raw in text.Split(new[] { '+' }))
         {
             string part = raw.Trim().ToLowerInvariant();
             if (part == "ctrl") modifiers |= 2;
