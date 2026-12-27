@@ -7,10 +7,14 @@ A small Windows tray app that dims your side monitors while you game. The main d
 <img src="screenshot.png" width="420" alt="Midnight settings window">
 
 - Press **Ctrl+Alt+D** to dim, and again to undim. Change the hotkey in settings.
-- Side monitors go to 1% brightness by default. Drag the slider to change it, or turn on **Full black screen** to black them out completely.
+- Side monitors go fully black by default. Turn off **Full black screen** to dim them instead, and set how bright they stay with the slider.
 - Use a dimmed monitor to wake it: move the cursor, click or scroll there, or type in a window on it. It dims again 30 seconds after you last used it. Adjust that time in settings, from 5 seconds to 5 minutes.
 - Click the tray icon for settings. Right-click it to exit.
 - Turn on **Start with Windows** to have it ready in the tray after sign-in.
+
+## Download
+
+Get `Midnight.exe` from the [latest release](https://github.com/zeru1927/Midnight/releases/latest) and run it. It needs 64-bit Windows 10 or 11.
 
 ## Build
 

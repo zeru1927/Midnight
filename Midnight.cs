@@ -185,7 +185,7 @@ class Settings
     public bool FirstRun;
     public string Hotkey = "Ctrl+Alt+D";
     public int Brightness = 1;
-    public bool FullBlack;
+    public bool FullBlack = true;
     public int Level { get { return FullBlack ? 0 : Brightness; } }
     public bool WakeOnCursor = true;
     public int WakeSeconds = 30;
